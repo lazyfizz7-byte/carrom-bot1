@@ -9,19 +9,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Setup Java 11 (more compatible with older Flutter projects)
-      - uses: actions/setup-java@v4
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
-          java-version: '11'
+          java-version: '17'
+          cache: 'gradle'
 
-      # Setup Flutter
-      - uses: subosito/flutter-action@v2
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
         with:
           channel: 'stable'
 
-      - name: Accept Licenses
-        run: yes | flutter doctor --android-licenses || true
+      - name: Configure Flutter JDK
+        run: flutter config --jdk-dir="$JAVA_HOME"
 
       - name: Install Dependencies
         run: flutter pub get
