@@ -1,673 +1,260 @@
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
-import 'package:flutter_overlay_window/flutter_overlay_window.dart';
-import 'package:pip_view/pip_view.dart';
-import 'physics/carrom_physics.dart';
-import 'physics/aim_lines_painter.dart';
 
-void main() {
-  WidgetsFlutterBinding.ensureInitialized();
-  runApp(const CarromAimBotApp());
+void main() => runApp(const MaterialApp(
+  home: CarromAimDemo(),
+  debugShowCheckedModeBanner: false,
+));
+
+// ---------- MATH HELPERS ----------
+double dot(Offset a, Offset b) => a.dx * b.dx + a.dy * b.dy;
+Offset norm(Offset a) => a.distance == 0 ? Offset.zero : a / a.distance;
+
+class CoinObj {
+  final Offset pos;
+  final Color color;
+  const CoinObj(this.pos, this.color);
 }
 
-// System Floating Overlay entry point
-@pragma("vm:entry-point")
-void overlayMain() {
-  WidgetsFlutterBinding.ensureInitialized();
-  runApp(
-    const MaterialApp(
-      debugShowCheckedModeBanner: false,
-      home: CarromInGameOverlay(),
-    ),
-  );
+class Prediction {
+  final List<Offset> strikerPath;
+  final List<Offset> coinPath;
+  final CoinObj? hitCoin;
+  final bool willPot;
+  Prediction(this.strikerPath, this.coinPath, this.hitCoin, this.willPot);
 }
 
-class CarromAimBotApp extends StatelessWidget {
-  const CarromAimBotApp({super.key});
+// ---------- AIM ENGINE ----------
+class AimEngine {
+  static const double boardSize = 800;
+  static const double coinR = 16;
+  static const double strikerR = 20;
+  static const List<Offset> pockets = [
+    Offset(40, 40), Offset(760, 40),
+    Offset(40, 760), Offset(760, 760),
+  ];
 
-  @override
-  Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'Carrom Disc Pool Aim Assistant',
-      debugShowCheckedModeBanner: false,
-      theme: ThemeData.dark().copyWith(
-        scaffoldBackgroundColor: const Color(0xFF0F172A),
-        colorScheme: const ColorScheme.dark(
-          primary: Color(0xFF00E5FF),
-          secondary: Color(0xFFFF9100),
-          surface: Color(0xFF1E293B),
-        ),
-      ),
-      home: const PIPView(
-        builder: _buildPipView,
-      ),
-    );
+  // Wall bounce path
+  static List<Offset> bouncePath(Offset origin, Offset dir, double r, int bounces) {
+    var points = <Offset>[origin];
+    var o = origin;
+    var d = norm(dir);
+    for (int i = 0; i <= bounces; i++) {
+      double tx = double.infinity, ty = double.infinity;
+      if (d.dx > 0.0001) tx = ((800 - r) - o.dx) / d.dx;
+      if (d.dx < -0.0001) tx = (r - o.dx) / d.dx;
+      if (d.dy > 0.0001) ty = ((800 - r) - o.dy) / d.dy;
+      if (d.dy < -0.0001) ty = (r - o.dy) / d.dy;
+
+      double t = math.min(tx, ty);
+      if (t.isInfinite) break;
+      Offset end = o + d * t;
+      points.add(end);
+      if (i == bounces) break;
+      d = tx < ty ? Offset(-d.dx, d.dy) : Offset(d.dx, -d.dy);
+      o = end + d * 0.5;
+    }
+    return points;
   }
 
-  static Widget _buildPipView(BuildContext context, bool isFloating) {
-    return CarromBotHome(isFloating: isFloating);
-  }
-}
+  // Main Raycast: Striker -> Coin -> Pocket / Wall
+  static Prediction predict(Offset striker, Offset aimDir, List<CoinObj> coins) {
+    Offset dir = norm(aimDir);
+    CoinObj? hitCoin;
+    double bestT = double.infinity;
+    Offset? ghost;
 
-class CarromBotHome extends StatefulWidget {
-  final bool isFloating;
-  const CarromBotHome({super.key, this.isFloating = false});
+    double R = coinR + strikerR;
+    for (var coin in coins) {
+      Offset toCoin = coin.pos - striker;
+      double tca = dot(toCoin, dir);
+      if (tca < 0) continue;
+      double d2 = dot(toCoin, toCoin) - tca * tca;
+      if (d2 > R * R) continue;
+      double t = tca - math.sqrt(R * R - d2);
+      if (t < bestT) {
+        bestT = t;
+        hitCoin = coin;
+        ghost = striker + dir * t;
+      }
+    }
 
-  @override
-  State<CarromBotHome> createState() => _CarromBotHomeState();
-}
+    if (hitCoin == null) {
+      return Prediction(bouncePath(striker, dir, strikerR, 3), [], null, false);
+    }
 
-class _CarromBotHomeState extends State<CarromBotHome> {
-  final double boardSize = 400.0;
-  final double strikerRadius = 18.0;
-  final double coinRadius = 14.0;
-  final double cushionInset = 28.0;
+    // Ghost Ball -> Coin Direction
+    Offset coinDir = norm(hitCoin.pos - ghost!);
 
-  late Offset strikerPos;
-  double aimAngle = -math.pi / 2;
-  bool showCushionBounce = true;
-  bool showCoinDeflection = true;
-  bool isOverlayActive = false;
+    // Will coin go to pocket?
+    bool willPot = false;
+    Offset? potPocket;
+    for (var p in pockets) {
+      double tca = dot(p - hitCoin.pos, coinDir);
+      if (tca < 0) continue;
+      Offset closest = hitCoin.pos + coinDir * tca;
+      if ((closest - p).distance < 38) { willPot = true; potPocket = p; break; }
+    }
 
-  late List<Offset> coins;
-  late List<CoinType> coinTypes;
+    List<Offset> coinPath = willPot
+        ? [hitCoin.pos, potPocket!]
+        : bouncePath(hitCoin.pos, coinDir, coinR, 2);
 
-  int? draggedCoinIndex;
-  bool isDraggingStriker = false;
-  bool isAiming = false;
+    // Striker deflection after hit
+    Offset deflect = dir - coinDir * dot(dir, coinDir);
+    List<Offset> strikerPath;
+    if (deflect.distance > 0.2) {
+      strikerPath = [striker, ...bouncePath(ghost, norm(deflect), strikerR, 1)];
+    } else {
+      strikerPath = [striker, ghost];
+    }
 
-  @override
-  void initState() {
-    super.initState();
-    _resetPositions();
-    _checkOverlayState();
-  }
-
-  Future<void> _checkOverlayState() async {
-    try {
-      final active = await FlutterOverlayWindow.isActive();
-      if (mounted) setState(() => isOverlayActive = active);
-    } catch (_) {}
-  }
-
-  void _resetPositions() {
-    final center = boardSize / 2;
-    strikerPos = Offset(center, boardSize - cushionInset - 40.0);
-
-    coins = [
-      Offset(center, center), // Queen
-      Offset(center - 24, center),
-      Offset(center + 24, center),
-      Offset(center, center - 24),
-      Offset(center, center + 24),
-      Offset(center - 18, center - 20),
-      Offset(center + 18, center + 20),
-      Offset(center - 18, center + 20),
-      Offset(center + 18, center - 20),
-    ];
-
-    coinTypes = [
-      CoinType.queen,
-      CoinType.white,
-      CoinType.white,
-      CoinType.black,
-      CoinType.black,
-      CoinType.black,
-      CoinType.white,
-      CoinType.white,
-      CoinType.black,
-    ];
+    return Prediction(strikerPath, coinPath, hitCoin, willPot);
   }
 
-  Offset get aimDir => Offset(math.cos(aimAngle), math.sin(aimAngle));
+  // AI: Find best coin + pocket automatically
+  static double? bestAimAngle(Offset striker, List<CoinObj> coins) {
+    double bestScore = double.infinity;
+    double? bestAngle;
+    double R = coinR + strikerR;
 
-  Future<void> _toggleSystemOverlay() async {
-    try {
-      final isGranted = await FlutterOverlayWindow.isPermissionGranted();
-      if (!isGranted) {
-        final res = await FlutterOverlayWindow.requestPermission();
-        if (res != true) {
-          if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(
-                content: Text('⚠️ Please enable "Display over other apps" permission in Settings'),
-                backgroundColor: Colors.redAccent,
-              ),
-            );
+    for (var coin in coins) {
+      for (var pocket in pockets) {
+        Offset pocketDir = norm(pocket - coin.pos);
+        Offset ghostReq = coin.pos - pocketDir * R;
+        if (ghostReq.dx < 0 || ghostReq.dx > 800 || ghostReq.dy < 0 || ghostReq.dy > 800) continue;
+        Offset aimDir = norm(ghostReq - striker);
+
+        double cut = math.acos(dot(aimDir, pocketDir).clamp(-1.0, 1.0).toDouble());
+        if (cut > 1.35) continue; // cut too hard, impossible
+
+        // Blocker check
+        bool blocked = false;
+        Offset segDir = norm(ghostReq - striker);
+        double segLen = (ghostReq - striker).distance;
+        for (var other in coins) {
+          if (other == coin) continue;
+          double t = dot(other.pos - striker, segDir);
+          if (t > 0 && t < segLen) {
+            Offset closest = striker + segDir * t;
+            if ((closest - other.pos).distance < coinR * 2) blocked = true;
           }
-          return;
         }
-      }
+        if (blocked) continue;
 
-      final isActive = await FlutterOverlayWindow.isActive();
-      if (isActive) {
-        await FlutterOverlayWindow.closeOverlay();
-        setState(() => isOverlayActive = false);
-      } else {
-        // Show Full Screen overlay so guidelines float right on top of Carrom Disc Pool
-        await FlutterOverlayWindow.showOverlay(
-          enableDrag: false,
-          overlayTitle: "Carrom Aim Guideline",
-          overlayContent: 'Aim bot active on Carrom Pool',
-          flag: OverlayFlag.defaultFlag,
-          visibility: NotificationVisibility.visibilityPublic,
-          positionGravity: PositionGravity.auto,
-          height: WindowSize.matchParent,
-          width: WindowSize.matchParent,
-        );
-        setState(() => isOverlayActive = true);
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text('🎯 Floating Overlay Started! Switch to Carrom Disc Pool.'),
-              backgroundColor: Colors.green,
-            ),
-          );
+        double score = cut * 1000 + (ghostReq - striker).distance + (pocket - coin.pos).distance * 0.5;
+        if (score < bestScore) {
+          bestScore = score;
+          bestAngle = math.atan2(aimDir.dy, aimDir.dx);
         }
-      }
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Error launching overlay: $e')),
-        );
       }
     }
+    return bestAngle;
+  }
+}
+
+// ---------- PAINTER ----------
+class BoardPainter extends CustomPainter {
+  final Offset striker;
+  final List<CoinObj> coins;
+  final Prediction pred;
+  BoardPainter(this.striker, this.coins, this.pred);
+
+  void drawPath(Canvas c, List<Offset> pts, Color col, double w) {
+    var p = Paint()..color = col..strokeWidth = w..strokeCap = StrokeCap.round;
+    for (int i = 0; i < pts.length - 1; i++) c.drawLine(pts[i], pts[i + 1], p);
   }
 
   @override
-  Widget build(BuildContext context) {
-    if (widget.isFloating) {
-      return _buildFloatingPipContent();
+  void paint(Canvas canvas, Size size) {
+    double s = size.width / 800;
+    canvas.scale(s, s);
+    canvas.drawRect(const Rect.fromLTWH(0, 0, 800, 800), Paint()..color = const Color(0xFFF0C48C));
+    canvas.drawRect(const Rect.fromLTWH(50, 50, 700, 700),
+        Paint()..color = Colors.transparent..style = PaintingStyle.stroke..strokeWidth = 4..color = Colors.brown);
+
+    for (var p in AimEngine.pockets) {
+      canvas.drawCircle(p, 36, Paint()..color = Colors.black);
     }
+
+    drawPath(canvas, pred.strikerPath, Colors.white, 4);
+    if (pred.coinPath.isNotEmpty) {
+      drawPath(canvas, pred.coinPath, pred.willPot ? Colors.green : Colors.yellow, 4);
+    }
+
+    for (var coin in coins) {
+      canvas.drawCircle(coin.pos, AimEngine.coinR, Paint()..color = coin.color);
+      canvas.drawCircle(coin.pos, AimEngine.coinR,
+          Paint()..style = PaintingStyle.stroke..strokeWidth = 2..color = Colors.black);
+    }
+    canvas.drawCircle(striker, AimEngine.strikerR, Paint()..color = Colors.white);
+    canvas.drawCircle(striker, AimEngine.strikerR,
+        Paint()..style = PaintingStyle.stroke..strokeWidth = 2..color = Colors.black);
+  }
+
+  @override
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => true;
+}
+
+// ---------- DEMO UI ----------
+class CarromAimDemo extends StatefulWidget {
+  const CarromAimDemo({super.key});
+  @override
+  State<CarromAimDemo> createState() => _CarromAimDemoState();
+}
+
+class _CarromAimDemoState extends State<CarromAimDemo> {
+  Offset striker = const Offset(400, 650);
+  double aimAngle = -math.pi / 2;
+  List<CoinObj> coins = const [
+    CoinObj(Offset(400, 400), Colors.white),
+    CoinObj(Offset(400, 350), Colors.red),
+    CoinObj(Offset(500, 300), Colors.black),
+    CoinObj(Offset(320, 280), Colors.white),
+  ];
+
+  @override
+  Widget build(BuildContext context) {
+    var dir = Offset(math.cos(aimAngle), math.sin(aimAngle));
+    var pred = AimEngine.predict(striker, dir, coins);
 
     return Scaffold(
-      appBar: AppBar(
-        title: Row(
-          children: [
-            Container(
-              padding: const EdgeInsets.all(6),
-              decoration: BoxDecoration(
-                color: const Color(0xFF00E5FF).withValues(alpha: 0.2),
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: const Icon(Icons.gps_fixed, color: Color(0xFF00E5FF)),
-            ),
-            const SizedBox(width: 10),
-            const Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  'Carrom Aim Assistant',
-                  style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
-                ),
-                Text(
-                  'Collision & Trajectory Predictor',
-                  style: TextStyle(fontSize: 11, color: Colors.white70),
-                ),
-              ],
-            ),
-          ],
-        ),
-        actions: [
-          IconButton(
-            tooltip: 'Enter PiP',
-            icon: const Icon(Icons.picture_in_picture_alt, color: Color(0xFF00E5FF)),
+      backgroundColor: Colors.black,
+      appBar: AppBar(title: const Text("Carrom Aim Engine")),
+      body: Column(
+        children: [
+          AspectRatio(
+            aspectRatio: 1,
+            child: LayoutBuilder(builder: (context, constraints) {
+              return GestureDetector(
+                onPanDown: (d) => _update(d.localPosition, constraints.maxWidth),
+                onPanUpdate: (d) => _update(d.localPosition, constraints.maxWidth),
+                child: CustomPaint(painter: BoardPainter(striker, coins, pred), child: const SizedBox.expand()),
+              );
+            }),
+          ),
+          const SizedBox(height: 20),
+          Text(
+            pred.willPot ? "POT SHOT!" : pred.hitCoin != null ? "Coin Hit" : "Wall Shot",
+            style: const TextStyle(color: Colors.white, fontSize: 20, fontWeight: FontWeight.bold),
+          ),
+          const SizedBox(height: 10),
+          ElevatedButton(
             onPressed: () {
-              PIPView.of(context)?.presentBelow(
-                const Scaffold(
-                  backgroundColor: Colors.black,
-                  body: Center(
-                    child: Text('Underlying Game Screen', style: TextStyle(color: Colors.white30)),
-                  ),
-                ),
-              );
+              var angle = AimEngine.bestAimAngle(striker, coins);
+              if (angle != null) setState(() => aimAngle = angle);
             },
-          ),
-          IconButton(
-            tooltip: 'Reset board',
-            icon: const Icon(Icons.refresh),
-            onPressed: () => setState(_resetPositions),
-          ),
-        ],
-      ),
-      body: SafeArea(
-        child: SingleChildScrollView(
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 8.0),
-            child: Column(
-              children: [
-                // Quick Launch Card
-                Container(
-                  width: double.infinity,
-                  padding: const EdgeInsets.all(14),
-                  decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                      colors: isOverlayActive
-                          ? [const Color(0xFF064E3B), const Color(0xFF047857)]
-                          : [const Color(0xFF0F2027), const Color(0xFF203A43)],
-                    ),
-                    borderRadius: BorderRadius.circular(14),
-                    border: Border.all(
-                      color: isOverlayActive ? const Color(0xFF10B981) : const Color(0xFF00E5FF),
-                      width: 1.5,
-                    ),
-                  ),
-                  child: Row(
-                    children: [
-                      Icon(
-                        isOverlayActive ? Icons.check_circle : Icons.sports_esports,
-                        color: isOverlayActive ? Colors.greenAccent : const Color(0xFF00E5FF),
-                        size: 32,
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              isOverlayActive ? 'Floating Overlay Active' : 'Start Over Carrom Game',
-                              style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
-                            ),
-                            Text(
-                              isOverlayActive
-                                  ? 'Switch to Carrom Disc Pool to use aim guidelines!'
-                                  : 'Floats translucent extended guidelines directly over the game board.',
-                              style: const TextStyle(fontSize: 11, color: Colors.white70),
-                            ),
-                          ],
-                        ),
-                      ),
-                      ElevatedButton(
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: isOverlayActive ? Colors.redAccent : const Color(0xFF00E5FF),
-                          foregroundColor: isOverlayActive ? Colors.white : Colors.black,
-                        ),
-                        onPressed: _toggleSystemOverlay,
-                        child: Text(isOverlayActive ? 'Stop' : 'Start'),
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(height: 12),
-                _buildControlHeader(),
-                const SizedBox(height: 12),
-                _buildInteractiveBoard(),
-                const SizedBox(height: 16),
-                _buildAimControls(),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildFloatingPipContent() {
-    return Container(
-      color: Colors.black.withValues(alpha: 0.65),
-      child: Center(
-        child: AspectRatio(
-          aspectRatio: 1.0,
-          child: CustomPaint(
-            painter: AimLinesPainter(
-              strikerPos: strikerPos,
-              aimDir: aimDir,
-              coins: coins,
-              coinTypes: coinTypes,
-              boardSize: boardSize,
-              strikerRadius: strikerRadius,
-              coinRadius: coinRadius,
-              cushionInset: cushionInset,
-              showCushionReflection: showCushionBounce,
-              showCoinDeflection: showCoinDeflection,
-              drawBoardBackground: true,
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildControlHeader() {
-    return Container(
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-        color: const Color(0xFF1E293B),
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: Colors.white12),
-      ),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceAround,
-        children: [
-          Row(
-            children: [
-              Container(
-                width: 12,
-                height: 12,
-                decoration: const BoxDecoration(shape: BoxShape.circle, color: Color(0xFF00E5FF)),
-              ),
-              const SizedBox(width: 6),
-              const Text('Striker Line', style: TextStyle(fontSize: 12)),
-            ],
-          ),
-          Row(
-            children: [
-              Container(
-                width: 12,
-                height: 12,
-                decoration: const BoxDecoration(shape: BoxShape.circle, color: Color(0xFFFF9100)),
-              ),
-              const SizedBox(width: 6),
-              const Text('Coin Path', style: TextStyle(fontSize: 12)),
-            ],
-          ),
-          Row(
-            children: [
-              Container(
-                width: 12,
-                height: 12,
-                decoration: const BoxDecoration(shape: BoxShape.circle, color: Color(0xFF00E676)),
-              ),
-              const SizedBox(width: 6),
-              const Text('Pocket Target', style: TextStyle(fontSize: 12)),
-            ],
-          ),
+            child: const Text("FIND BEST SHOT (AI)"),
+          )
         ],
       ),
     );
   }
 
-  Widget _buildInteractiveBoard() {
-    return Center(
-      child: Container(
-        constraints: BoxConstraints(maxWidth: boardSize, maxHeight: boardSize),
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(16),
-          boxShadow: [
-            BoxShadow(
-              color: const Color(0xFF00E5FF).withValues(alpha: 0.15),
-              blurRadius: 20,
-              spreadRadius: 2,
-            ),
-          ],
-        ),
-        child: ClipRRect(
-          borderRadius: BorderRadius.circular(16),
-          child: GestureDetector(
-            onPanStart: (details) {
-              final pos = details.localPosition;
-              if ((pos - strikerPos).distance <= strikerRadius * 1.8) {
-                isDraggingStriker = true;
-                return;
-              }
-              for (int i = 0; i < coins.length; i++) {
-                if ((pos - coins[i]).distance <= coinRadius * 1.8) {
-                  draggedCoinIndex = i;
-                  return;
-                }
-              }
-              isAiming = true;
-              setState(() {
-                final diff = pos - strikerPos;
-                aimAngle = math.atan2(diff.dy, diff.dx);
-              });
-            },
-            onPanUpdate: (details) {
-              final pos = details.localPosition;
-              final minBound = cushionInset + coinRadius;
-              final maxBound = boardSize - cushionInset - coinRadius;
-              final clamped = Offset(
-                pos.dx.clamp(minBound, maxBound),
-                pos.dy.clamp(minBound, maxBound),
-              );
-
-              if (isDraggingStriker) {
-                setState(() => strikerPos = clamped);
-              } else if (draggedCoinIndex != null) {
-                setState(() => coins[draggedCoinIndex!] = clamped);
-              } else if (isAiming) {
-                setState(() {
-                  final diff = pos - strikerPos;
-                  aimAngle = math.atan2(diff.dy, diff.dx);
-                });
-              }
-            },
-            onPanEnd: (_) {
-              isDraggingStriker = false;
-              draggedCoinIndex = null;
-              isAiming = false;
-            },
-            child: CustomPaint(
-              size: Size(boardSize, boardSize),
-              painter: AimLinesPainter(
-                strikerPos: strikerPos,
-                aimDir: aimDir,
-                coins: coins,
-                coinTypes: coinTypes,
-                boardSize: boardSize,
-                strikerRadius: strikerRadius,
-                coinRadius: coinRadius,
-                cushionInset: cushionInset,
-                showCushionReflection: showCushionBounce,
-                showCoinDeflection: showCoinDeflection,
-                drawBoardBackground: true,
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildAimControls() {
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: const Color(0xFF1E293B),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: Colors.white10),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              const Text('Striker Baseline Position', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
-              Text('${(strikerPos.dx).toInt()} px', style: const TextStyle(color: Color(0xFF00E5FF), fontWeight: FontWeight.bold)),
-            ],
-          ),
-          Slider(
-            min: cushionInset + strikerRadius + 20,
-            max: boardSize - cushionInset - strikerRadius - 20,
-            value: strikerPos.dx.clamp(
-              cushionInset + strikerRadius + 20,
-              boardSize - cushionInset - strikerRadius - 20,
-            ),
-            activeColor: const Color(0xFF00E5FF),
-            onChanged: (val) => setState(() => strikerPos = Offset(val, strikerPos.dy)),
-          ),
-          const SizedBox(height: 8),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              const Text('Fine Angle Adjustment (Degree)', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
-              Text('${(aimAngle * 180 / math.pi).toStringAsFixed(1)}°', style: const TextStyle(color: Color(0xFFFF9100), fontWeight: FontWeight.bold)),
-            ],
-          ),
-          Slider(
-            min: -math.pi,
-            max: 0,
-            value: aimAngle.clamp(-math.pi, 0),
-            activeColor: const Color(0xFFFF9100),
-            onChanged: (val) => setState(() => aimAngle = val),
-          ),
-          const Divider(color: Colors.white12, height: 24),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              const Text('Cushion Bank Bounce Lines'),
-              Switch(
-                value: showCushionBounce,
-                activeThumbColor: const Color(0xFF00E5FF),
-                onChanged: (v) => setState(() => showCushionBounce = v),
-              ),
-            ],
-          ),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              const Text('Coin Path & Pocket Predictor'),
-              Switch(
-                value: showCoinDeflection,
-                activeThumbColor: const Color(0xFF00E676),
-                onChanged: (v) => setState(() => showCoinDeflection = v),
-              ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-/// In-Game Floating HUD Overlay
-class CarromInGameOverlay extends StatefulWidget {
-  const CarromInGameOverlay({super.key});
-
-  @override
-  State<CarromInGameOverlay> createState() => _CarromInGameOverlayState();
-}
-
-class _CarromInGameOverlayState extends State<CarromInGameOverlay> {
-  // Screen and board dimensions
-  double boardPixelSize = 360.0;
-  Offset strikerPos = const Offset(180, 280);
-  double aimAngle = -math.pi / 2;
-  bool isTransparentMode = false;
-
-  // Real coin positions on board for simulation
-  List<Offset> coins = [
-    const Offset(180, 180), // Queen Center
-    const Offset(160, 180),
-    const Offset(200, 180),
-    const Offset(180, 160),
-    const Offset(180, 200),
-  ];
-  List<CoinType> coinTypes = [
-    CoinType.queen,
-    CoinType.white,
-    CoinType.white,
-    CoinType.black,
-    CoinType.black,
-  ];
-
-  @override
-  Widget build(BuildContext context) {
-    return Material(
-      color: Colors.transparent,
-      child: Stack(
-        children: [
-          // 1. Aim line overlay canvas (matches Carrom board area)
-          Center(
-            child: SizedBox(
-              width: boardPixelSize,
-              height: boardPixelSize,
-              child: CustomPaint(
-                painter: AimLinesPainter(
-                  strikerPos: strikerPos,
-                  aimDir: Offset(math.cos(aimAngle), math.sin(aimAngle)),
-                  coins: coins,
-                  coinTypes: coinTypes,
-                  boardSize: boardPixelSize,
-                  showCushionReflection: true,
-                  showCoinDeflection: true,
-                  drawBoardBackground: !isTransparentMode,
-                ),
-              ),
-            ),
-          ),
-
-          // 2. Floating Controller Pill at top
-          Positioned(
-            top: 40,
-            left: 20,
-            right: 20,
-            child: Center(
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                decoration: BoxDecoration(
-                  color: const Color(0xEE0F172A),
-                  borderRadius: BorderRadius.circular(24),
-                  border: Border.all(color: const Color(0xFF00E5FF), width: 1.5),
-                  boxShadow: const [
-                    BoxShadow(color: Colors.black45, blurRadius: 10),
-                  ],
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    const Icon(Icons.gps_fixed, color: Color(0xFF00E5FF), size: 18),
-                    const SizedBox(width: 8),
-                    Text(
-                      'Aim: ${(aimAngle * 180 / math.pi).toStringAsFixed(0)}°',
-                      style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.bold),
-                    ),
-                    const SizedBox(width: 12),
-                    IconButton(
-                      icon: Icon(
-                        isTransparentMode ? Icons.layers : Icons.layers_clear,
-                        color: Colors.amberAccent,
-                        size: 20,
-                      ),
-                      tooltip: 'Toggle Transparent HUD',
-                      onPressed: () => setState(() => isTransparentMode = !isTransparentMode),
-                    ),
-                    IconButton(
-                      icon: const Icon(Icons.close, color: Colors.redAccent, size: 20),
-                      tooltip: 'Close Overlay',
-                      onPressed: () => FlutterOverlayWindow.closeOverlay(),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-
-          // 3. Draggable Aim Joystick / Handle
-          Positioned(
-            bottom: 30,
-            left: 20,
-            right: 20,
-            child: Center(
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-                decoration: BoxDecoration(
-                  color: const Color(0xCC1E293B),
-                  borderRadius: BorderRadius.circular(20),
-                  border: Border.all(color: Colors.white24),
-                ),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    const Text(
-                      'Drag slider to align with in-game arrow',
-                      style: TextStyle(color: Colors.white70, fontSize: 11),
-                    ),
-                    Slider(
-                      value: aimAngle.clamp(-math.pi, 0),
-                      min: -math.pi,
-                      max: 0,
-                      activeColor: const Color(0xFF00E5FF),
-                      onChanged: (val) => setState(() => aimAngle = val),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
+  void _update(Offset local, double size) {
+    Offset boardPos = local / size * 800;
+    if ((boardPos - striker).distance > 20) {
+      setState(() => aimAngle = math.atan2(boardPos.dy - striker.dy, boardPos.dx - striker.dx));
+    }
   }
 }
